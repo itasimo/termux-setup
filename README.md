@@ -3,6 +3,21 @@
 My personal Termux environment — tools, colour themes, a theme-aware prompt,
 tmux, and a screensaver — in one `install.sh`.
 
+<p align="center">
+  <img src="docs/nightwatch.png" width="620" alt="nightwatch screensaver">
+</p>
+
+## Screenshots
+
+A greeting from the active theme on every new shell:
+
+<p align="center"><img src="docs/greeting.png" width="560" alt="shell greeting"></p>
+
+Everything is **theme-responsive** — here's the same `nightwatch` screensaver
+under Call of the Night, Nord and Dracula (colours come from your active theme):
+
+<p align="center"><img src="docs/themes.png" width="900" alt="nightwatch under three themes"></p>
+
 ## Install
 
 On a fresh Termux:
