@@ -1,0 +1,30 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# tmenu — a little fzf command palette for the tools in this folder.
+sel=$(printf '%s\n' \
+  'sshm      — connect to an SSH host' \
+  'ytm       — download audio/video (yt-dlp)' \
+  'fkill     — kill a process' \
+  'backup    — backup presets' \
+  'battwatch — start the battery watcher' \
+  'sermon    — serial monitor (tcpuart)' \
+  'mqttdash  — live MQTT dashboard' \
+  'mqtt-broker — start a local test broker' \
+  'serve     — render this folder in the browser (live reload)' \
+  'serve-share — put this folder online (temporary public URL + QR)' \
+  'serve-seed  — share a file/folder as a magnet link / .torrent' \
+  'nightwatch — full-screen night-sky screensaver (clock, weather, stocks)' \
+  | fzf --prompt="tools> " --header="Enter to run") || exit 0
+case "$sel" in
+  nightwatch*) nightwatch ;;
+  sshm*) sshm ;;
+  ytm*) ytm ;;
+  fkill*) fkill ;;
+  backup*) backup ;;
+  battwatch*) battwatch & disown; echo "battwatch started in the background" ;;
+  sermon*) read -rp "tcpuart port: " p; [ -n "$p" ] && sermon "$p" ;;
+  mqttdash*) mqttdash ;;
+  mqtt-broker*) mqtt-broker ;;
+  serve-share*) serve --share ;;
+  serve-seed*) read -rp "file or folder to seed: " f; [ -n "$f" ] && serve --seed "$f" ;;
+  serve*) serve ;;
+esac

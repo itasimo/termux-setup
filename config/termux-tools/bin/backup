@@ -1,0 +1,30 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# backup — one command, a few presets. Edit the paths/remotes to taste.
+#   backup dotfiles        tar your shell + theme + tools config to Downloads/backups
+#   backup send <files>    hand files to another device over croc (one-time code)
+#   backup pull <code>     receive files sent with croc
+#   backup photos          rsync camera roll to a remote (set REMOTE below first)
+#   backup cloud <path>    rclone-sync a path to a remote (needs `rclone config`)
+set -uo pipefail
+
+REMOTE_SSH="user@pc:~/tablet-backup"      # <-- edit for `backup photos`
+RCLONE_REMOTE="remote:tablet"             # <-- edit for `backup cloud`
+
+case "${1:-}" in
+  dotfiles)
+    dest=~/storage/downloads/backups; mkdir -p "$dest"
+    f="$dest/dotfiles-$(date +%F_%H%M).tgz"
+    tar czf "$f" -C ~ \
+      .zshrc .aliases .autostart .termux/colors.properties .termux/termux.properties \
+      .config/termux-themes .config/termux-tools .config/termux-powerup.zsh 2>/dev/null
+    echo "✓ $f  ($(du -h "$f" | cut -f1))" ;;
+  send)  shift; croc send "$@" ;;
+  pull)  shift; croc "$@" ;;
+  photos)
+    rsync -avh --progress ~/storage/dcim/ "$REMOTE_SSH"/dcim/ ;;
+  cloud)
+    shift; [ -n "${1:-}" ] || { echo "usage: backup cloud <local-path>"; exit 1; }
+    rclone sync -P "$1" "$RCLONE_REMOTE/$(basename "$1")" ;;
+  *)
+    echo "presets: dotfiles | send <files> | pull <code> | photos | cloud <path>" ;;
+esac

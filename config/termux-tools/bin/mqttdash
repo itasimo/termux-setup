@@ -1,0 +1,65 @@
+#!/data/data/com.termux/files/usr/bin/python
+"""mqttdash — live MQTT dashboard: the latest value for every topic, in a table.
+
+  mqttdash                   subscribe to '#' on 127.0.0.1:1883
+  mqttdash sensors/#         a specific topic filter
+  mqttdash '#' -h 10.0.0.5 -p 1883
+
+Uses mosquitto_sub (from the mosquitto package). Ctrl-C to quit.
+"""
+import subprocess, sys, time, shutil, os
+
+def main():
+    topic, broker, port = "#", "127.0.0.1", "1883"
+    args = sys.argv[1:]; i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "-h" and i + 1 < len(args): broker = args[i+1]; i += 2
+        elif a == "-p" and i + 1 < len(args): port = args[i+1]; i += 2
+        else: topic = a; i += 1
+
+    if not shutil.which("mosquitto_sub"):
+        print("needs mosquitto_sub  (pkg install mosquitto)"); sys.exit(1)
+
+    cmd = ["mosquitto_sub", "-h", broker, "-p", port, "-t", topic, "-v", "-F", "%t\t%p"]
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, bufsize=1)
+    except OSError as e:
+        print(e); sys.exit(1)
+
+    data = {}  # topic -> [value, count, last_epoch]
+
+    def draw():
+        os.system("clear")
+        w = min(max((len(t) for t in data), default=12), 36)
+        print(f"\x1b[1m MQTT \x1b[0m \x1b[90m{broker}:{port}\x1b[0m  filter=\x1b[36m{topic}\x1b[0m"
+              f"   {len(data)} topics   \x1b[90m{time.strftime('%H:%M:%S')}\x1b[0m")
+        print(" " + "─" * (w + 46))
+        now = time.time()
+        for t in sorted(data):
+            val, cnt, ts = data[t]
+            val = val.replace("\n", " ")[:32]
+            age = now - ts
+            fresh = "\x1b[32m" if age < 3 else "\x1b[90m"
+            print(f" \x1b[36m{t:<{w}}\x1b[0m  {fresh}{val:<32}\x1b[0m \x1b[90m×{cnt}  {age:4.0f}s\x1b[0m")
+        print(" " + "─" * (w + 46))
+        print(" \x1b[90mCtrl-C to quit\x1b[0m")
+
+    draw()
+    try:
+        for line in proc.stdout:
+            t, _, v = line.partition("\t")
+            t, v = t.strip(), v.strip()
+            if not t:
+                continue
+            cnt = data.get(t, ["", 0, 0])[1] + 1
+            data[t] = [v, cnt, time.time()]
+            draw()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        proc.terminate()
+        print("\n\x1b[36m■ closed\x1b[0m")
+
+if __name__ == "__main__":
+    main()

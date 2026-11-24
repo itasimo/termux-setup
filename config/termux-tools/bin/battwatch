@@ -1,0 +1,33 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# battwatch — background battery watcher using Termux:API.
+# Notifies when charging reaches FULL, or when the battery drops to LOW.
+#   battwatch                 defaults: full=100, low=15, every 120s
+#   battwatch 85 20 60        full=85, low=20, check every 60s
+# Start it in the background:  battwatch & disown     (or add to ~/.autostart)
+full="${1:-100}"; low="${2:-15}"; interval="${3:-120}"
+command -v termux-battery-status >/dev/null || { echo "needs Termux:API"; exit 1; }
+
+termux-wake-lock
+cleanup() { termux-wake-unlock 2>/dev/null; termux-notification-remove battwatch 2>/dev/null; }
+trap 'cleanup; exit 0' INT TERM
+
+said_full=0; said_low=0
+while :; do
+  j=$(termux-battery-status 2>/dev/null)
+  pct=$(jq -r '.percentage' <<<"$j" 2>/dev/null)
+  plug=$(jq -r '.plugged'   <<<"$j" 2>/dev/null)
+  [[ "$pct" =~ ^[0-9]+$ ]] || { sleep "$interval"; continue; }
+  if [ "$plug" != "UNPLUGGED" ]; then
+    said_low=0
+    if [ "$pct" -ge "$full" ] && [ "$said_full" = 0 ]; then
+      termux-notification --id battwatch -t "🔋 Battery $pct%" -c "Charged — unplug to spare the battery"
+      termux-toast "Battery $pct% — unplug"; said_full=1
+    fi
+  else
+    said_full=0
+    if [ "$pct" -le "$low" ] && [ "$said_low" = 0 ]; then
+      termux-notification --id battwatch -t "🪫 Battery low: $pct%" -c "Plug in soon"; said_low=1
+    fi
+  fi
+  sleep "$interval"
+done

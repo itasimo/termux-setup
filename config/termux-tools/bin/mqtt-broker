@@ -1,0 +1,19 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# mqtt-broker — start a local mosquitto broker for testing.
+# Listens on 1883 (all interfaces), anonymous access. Ctrl-C to stop.
+#   mqtt-broker            foreground, verbose
+#   mqtt-broker -d         background (prints nothing; stop with fkill)
+conf="$HOME/.config/termux-tools/mosquitto.conf"
+if [ ! -f "$conf" ]; then
+  cat > "$conf" <<'EOF'
+listener 1883 0.0.0.0
+allow_anonymous true
+EOF
+fi
+if [ "${1:-}" = "-d" ]; then
+  mosquitto -c "$conf" >/dev/null 2>&1 & disown
+  echo "▶ mosquitto running in background on :1883 (stop with fkill)"
+else
+  echo "▶ mosquitto on :1883 (anonymous) — Ctrl-C to stop"
+  exec mosquitto -c "$conf" -v
+fi

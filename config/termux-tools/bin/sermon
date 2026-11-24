@@ -1,0 +1,65 @@
+#!/data/data/com.termux/files/usr/bin/python
+"""sermon — serial monitor over a tcpuart TCP bridge.
+
+Each incoming line is timestamped and logged to ~/serial-logs/. Type a line and
+press Enter to send it to the module. Ctrl-C to quit.
+
+  sermon <port>              connect to 127.0.0.1:<port>  (tcpuart default)
+  sermon <host> <port>       connect to a remote bridge
+"""
+import socket, sys, threading, time, os, datetime
+
+def main():
+    a = sys.argv[1:]
+    if not a:
+        print("usage: sermon <port> | sermon <host> <port>"); sys.exit(1)
+    host, port = ("127.0.0.1", a[0]) if len(a) == 1 else (a[0], a[1])
+    try:
+        port = int(port)
+    except ValueError:
+        print("port must be a number"); sys.exit(1)
+
+    logdir = os.path.expanduser("~/serial-logs"); os.makedirs(logdir, exist_ok=True)
+    logpath = os.path.join(logdir, f"sermon_{host}_{port}_{time.strftime('%Y%m%d_%H%M%S')}.log")
+    try:
+        s = socket.create_connection((host, port), timeout=10)
+    except OSError as e:
+        print(f"\x1b[31m✗ could not connect to {host}:{port} — {e}\x1b[0m"); sys.exit(1)
+
+    log = open(logpath, "a", buffering=1)
+    print(f"\x1b[36m▶ {host}:{port} connected — type to send, Ctrl-C to quit\x1b[0m")
+    print(f"\x1b[90m  logging to {logpath}\x1b[0m")
+    stop = threading.Event()
+
+    def reader():
+        buf = b""
+        while not stop.is_set():
+            try:
+                data = s.recv(4096)
+            except OSError:
+                break
+            if not data:
+                print("\x1b[31m✗ connection closed by peer\x1b[0m"); stop.set(); break
+            buf += data
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                text = line.decode("utf-8", "replace").rstrip("\r")
+                ts = datetime.datetime.now().strftime("%H:%M:%S.%f")[:-3]
+                print(f"\x1b[90m{ts}\x1b[0m  {text}")
+                log.write(f"{ts}  {text}\n")
+
+    threading.Thread(target=reader, daemon=True).start()
+    try:
+        for line in sys.stdin:
+            if stop.is_set():
+                break
+            s.sendall(line.rstrip("\n").encode() + b"\r\n")
+            log.write(f"{datetime.datetime.now():%H:%M:%S.%f}  -> {line.rstrip()}\n"[:-4])
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop.set(); s.close(); log.close()
+        print("\n\x1b[36m■ closed\x1b[0m")
+
+if __name__ == "__main__":
+    main()

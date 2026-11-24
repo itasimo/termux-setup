@@ -1,0 +1,10 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# fkill — fuzzy-pick one or more processes and kill them.
+#   fkill          pick with fzf (TAB = select several), sends SIGTERM
+#   fkill -9       send SIGKILL instead
+sig="${1:-TERM}"; sig="${sig#-}"
+pick=$(ps -eo pid,ppid,%cpu,comm,args 2>/dev/null | sed 1d \
+  | fzf -m --with-nth=1,3,4.. --header="TAB=multi · Enter=kill (SIG$sig)" --prompt="kill> ")
+[ -z "$pick" ] && exit 0
+pids=$(awk '{print $1}' <<<"$pick")
+echo "$pids" | xargs -r kill -"$sig" && echo "killed: $(echo $pids | tr '\n' ' ')"

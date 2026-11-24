@@ -1,0 +1,395 @@
+#!/data/data/com.termux/files/usr/bin/python
+"""serve — local web server for a folder, with live reload, public sharing and
+seeding.
+
+Serves a directory over HTTP so HTML pages RENDER (images, CSS and relative
+links work) instead of being downloaded by Android. The page auto-reloads when
+any file in the folder changes.
+
+  serve                  serve ./ on :8080 and open the browser
+  serve ./site           serve ./site on :8080
+  serve ./site 3000      serve ./site on :3000
+  serve -n               don't open the browser automatically
+  serve -v               show each HTTP request (off by default)
+
+The status block (links + QR) redraws itself to fit when you resize the
+terminal, so it never ends up mangled.
+
+Share it off your tablet (works through mobile/carrier NAT — no root, no
+port-forwarding), via an ssh reverse tunnel to localhost.run / serveo.net:
+
+  serve --share          also expose a temporary public https://… URL + QR code
+  serve -s ./site 3000   share a specific folder
+
+Hand someone a file or folder as a magnet link / .torrent (your tablet is the
+source, served over the public tunnel as a BEP-19 webseed, so any torrent app
+can pull it):
+
+  serve --seed movie.mp4     magnet + .torrent + direct link + QR
+  serve --seed ./album       seed a whole folder
+
+Anyone with the link, magnet or QR can access the files while serve is running.
+Stop it (Ctrl-C) and the public URL, tunnel and torrent go away.
+"""
+import os, sys, re, time, threading, http.server, socketserver, functools
+import urllib.parse, subprocess, shutil, tempfile, json, signal, textwrap
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TORRENT_HELPER = os.path.join(HERE, "..", "lib", "mktorrent.mjs")
+QR_HELPER = os.path.join(HERE, "..", "lib", "qr.js")
+
+RELOAD_JS = b"""
+<script>
+(function(){
+  var last=null;
+  function check(){
+    fetch('/__mtime__',{cache:'no-store'}).then(function(r){return r.text();})
+      .then(function(t){ if(last!==null && t!==last){ location.reload(); } last=t; })
+      .catch(function(){});
+  }
+  setInterval(check, 1000); check();
+})();
+</script>
+"""
+
+C = {"c":"\x1b[36m","g":"\x1b[32m","y":"\x1b[33m","r":"\x1b[31m","d":"\x1b[90m","b":"\x1b[1m","x":"\x1b[0m"}
+
+def tree_mtime(root):
+    m = 0.0
+    for dp, dn, fn in os.walk(root):
+        dn[:] = [d for d in dn if not d.startswith('.') and d not in ('node_modules', '__pycache__')]
+        for f in fn:
+            try: m = max(m, os.path.getmtime(os.path.join(dp, f)))
+            except OSError: pass
+    return m
+
+class Handler(http.server.SimpleHTTPRequestHandler):
+    verbose = False
+    def log_message(self, fmt, *a):
+        if Handler.verbose:
+            sys.stderr.write("  \x1b[90m" + (fmt % a) + "\x1b[0m\n")
+    def end_headers(self):
+        self.send_header('Cache-Control', 'no-store')
+        super().end_headers()
+    def _send_bytes(self, data, ctype):
+        self.send_response(200)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    def do_GET(self):
+        path = urllib.parse.urlparse(self.path).path
+        if path == '/__mtime__':
+            self._send_bytes(("%f" % tree_mtime(self.directory)).encode(), 'text/plain')
+            return
+        fspath = self.translate_path(self.path)
+        if os.path.isdir(fspath):
+            idx = os.path.join(fspath, 'index.html')
+            if os.path.exists(idx):
+                fspath = idx
+        if fspath.endswith('.html') and os.path.isfile(fspath):
+            try:
+                data = open(fspath, 'rb').read()
+            except OSError:
+                return super().do_GET()
+            # When reached through the https tunnel, tell the browser to fetch
+            # any http:// sub-resources over https too — otherwise it silently
+            # blocks them as "mixed content" and the page loads half-empty.
+            if self.headers.get('X-Forwarded-Proto', '').lower() == 'https':
+                meta = b'<meta http-equiv="Content-Security-Policy" content="upgrade-insecure-requests">'
+                if b'</head>' in data:
+                    data = data.replace(b'</head>', meta + b'</head>', 1)
+                elif b'<head>' in data:
+                    data = data.replace(b'<head>', b'<head>' + meta, 1)
+                else:
+                    data = meta + data
+            data = data.replace(b'</body>', RELOAD_JS + b'</body>', 1) if b'</body>' in data else data + RELOAD_JS
+            self._send_bytes(data, 'text/html; charset=utf-8')
+            return
+        return super().do_GET()
+
+def lan_ip():
+    try:
+        import socket
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]; s.close(); return ip
+    except OSError:
+        return None
+
+# ── public tunnel ────────────────────────────────────────────────────────────
+def _read_url(proc, pattern, timeout):
+    rx = re.compile(pattern)
+    holder, ev = {}, threading.Event()
+    def rd():
+        try:
+            for line in proc.stdout:
+                m = rx.search(line)
+                if m and 'url' not in holder:
+                    holder['url'] = m.group(0); ev.set()
+        except Exception:
+            pass
+        ev.set()
+    threading.Thread(target=rd, daemon=True).start()
+    ev.wait(timeout)
+    return holder.get('url')
+
+def start_tunnel(port, timeout=30):
+    """Return (public_url, process) or (None, None)."""
+    if not shutil.which("ssh"):
+        print(f"{C['y']}  ssh not found — can't open a public tunnel.{C['x']}")
+        return None, None
+    base = ["ssh", "-o", "StrictHostKeyChecking=accept-new", "-o", "ServerAliveInterval=15",
+            "-o", "ExitOnForwardFailure=yes", "-R", f"80:localhost:{port}"]
+    providers = [
+        ("serveo.net",    base + ["serveo.net"],          r"https://[A-Za-z0-9.-]+\.(?:serveo\.net|serveousercontent\.com)"),
+        ("localhost.run", base + ["nokey@localhost.run"], r"https://[A-Za-z0-9.-]+\.lhr\.life"),
+    ]
+    for name, cmd, pat in providers:
+        print(f"{C['d']}  opening public tunnel via {name} …{C['x']}")
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        except OSError:
+            continue
+        url = _read_url(proc, pat, timeout)
+        if url:
+            return url, proc
+        try: proc.terminate()
+        except Exception: pass
+    print(f"{C['y']}  couldn't get a public URL (network/provider). Falling back to LAN only.{C['x']}")
+    return None, None
+
+_ANSI = re.compile(r'\x1b\[[0-9;]*m')
+
+def term_cols():
+    # Query the real terminal every time (ignores the stale COLUMNS the child
+    # inherited, so it's correct after a resize).
+    try:
+        return os.get_terminal_size(sys.stdout.fileno()).columns
+    except OSError:
+        try: return shutil.get_terminal_size((80, 24)).columns
+        except Exception: return 80
+
+def _vislen(s):
+    return len(_ANSI.sub('', s))
+
+def _rows(s, cols):
+    v = _vislen(s)
+    return max(1, -(-v // cols)) if cols else 1   # ceil division
+
+def wrap_lines(text, cols, indent="  ", color=None):
+    """Prose wrapped to the terminal width → list of lines."""
+    width = max(16, cols - len(indent))
+    out = []
+    for ln in (textwrap.wrap(text, width=width) if text else [""]):
+        out.append(f"{indent}{color or ''}{ln}{C['x'] if color else ''}")
+    return out
+
+def link_line(url, color="c", indent="  "):
+    """A URL on its own line (never hyphenated/split; may soft-wrap)."""
+    return [f"{indent}{C[color]}{url}{C['x']}"]
+
+def qr_data(text):
+    """Render the QR once; return (list_of_lines, width) or (None, 0)."""
+    try:
+        if shutil.which("node") and os.path.exists(QR_HELPER):
+            r = subprocess.run(["node", QR_HELPER, text, "0"], capture_output=True, text=True, timeout=10)
+            if r.returncode == 0 and r.stdout.strip():
+                lines = r.stdout.rstrip("\n").split("\n")
+                return lines, max((_vislen(l) for l in lines), default=0)
+    except Exception:
+        pass
+    return None, 0
+
+class Screen:
+    """A status block that redraws itself when the terminal resizes.
+
+    On a real terminal it repaints from an ABSOLUTE origin every time — home the
+    cursor + clear the screen (`\\x1b[H\\x1b[2J`) and emit explicit CR+LF — so it
+    can never accumulate the drifting / staircase offset that a relative
+    cursor-up redraw suffers when the screen scrolls or a signal lands mid-write.
+    """
+    def __init__(self):
+        self.tty = sys.stdout.isatty()
+    def draw(self, lines, cols):
+        if self.tty:
+            out = "\x1b[H\x1b[2J" + "\r\n".join(lines) + "\r\n"
+        else:
+            out = "\n".join(lines) + "\n"
+        try:
+            sys.stdout.write(out); sys.stdout.flush()
+        except Exception:
+            pass
+
+# ── seeding (magnet / torrent) ───────────────────────────────────────────────
+def build_torrent(target, name, webseed_base, out_path):
+    """Call the node helper. Returns dict {infoHash, magnet, torrent} or None."""
+    if not shutil.which("node"):
+        print(f"{C['r']}  node not found — can't build a torrent.{C['x']}"); return None
+    if not os.path.exists(TORRENT_HELPER):
+        print(f"{C['r']}  torrent helper missing: {TORRENT_HELPER}{C['x']}"); return None
+    try:
+        r = subprocess.run(["node", TORRENT_HELPER, target, name, webseed_base or "", out_path],
+                           capture_output=True, text=True, timeout=120)
+    except Exception as e:
+        print(f"{C['r']}  torrent build failed: {e}{C['x']}"); return None
+    if r.returncode != 0:
+        print(f"{C['r']}  torrent build failed: {r.stderr.strip() or r.stdout.strip()}{C['x']}"); return None
+    try:
+        return json.loads(r.stdout.strip().splitlines()[-1])
+    except Exception:
+        print(f"{C['r']}  couldn't parse torrent output.{C['x']}"); return None
+
+# ── main ─────────────────────────────────────────────────────────────────────
+def main():
+    args = sys.argv[1:]
+    open_browser, share, do_qr, seed_target = True, False, True, None
+    rest = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-n", "--no-open"): open_browser = False
+        elif a in ("-s", "--share"): share = True
+        elif a == "--no-qr": do_qr = False
+        elif a in ("-v", "--verbose"): Handler.verbose = True
+        elif a == "--seed":
+            if i + 1 >= len(args):
+                print("--seed needs a file or folder"); sys.exit(1)
+            seed_target = args[i + 1]; i += 1
+        elif a in ("-h", "--help"):
+            print(__doc__); sys.exit(0)
+        else:
+            rest.append(a)
+        i += 1
+
+    staging = None
+    if seed_target:
+        share = True  # seeding needs a reachable URL for the webseed
+        seed_target = os.path.abspath(seed_target)
+        if not os.path.exists(seed_target):
+            print(f"{C['r']}not found:{C['x']} {seed_target}"); sys.exit(1)
+        name = os.path.basename(seed_target.rstrip("/"))
+        staging = tempfile.mkdtemp(prefix="serve-seed-")
+        try:
+            os.symlink(seed_target, os.path.join(staging, name))
+        except OSError as e:
+            print(f"{C['r']}couldn't stage {name}: {e}{C['x']}"); sys.exit(1)
+        directory = staging
+        port = int(rest[0]) if len(rest) >= 1 else 8080
+    else:
+        directory = os.path.abspath(rest[0]) if len(rest) >= 1 else os.getcwd()
+        port = int(rest[1]) if len(rest) >= 2 else 8080
+    if not os.path.isdir(directory):
+        print(f"not a folder: {directory}"); sys.exit(1)
+
+    handler = functools.partial(Handler, directory=directory)
+    try:
+        socketserver.ThreadingTCPServer.allow_reuse_address = True
+        httpd = socketserver.ThreadingTCPServer(("0.0.0.0", port), handler)
+    except OSError as e:
+        print(f"{C['r']}✗ can't use port {port} — {e}{C['x']}"); sys.exit(1)
+
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+    local = f"http://127.0.0.1:{port}/"
+    ip = lan_ip()
+    public, tunnel = (None, None)
+    if share:
+        public, tunnel = start_tunnel(port)
+
+    # Build the content once (torrent, QR); the *layout* is recomputed on every
+    # draw so it adapts when the terminal is resized.
+    qr_text = None
+    if seed_target:
+        base = (public.rstrip("/") + "/") if public else (f"http://{ip}:{port}/" if ip else local)
+        tor = os.path.join(staging, name + ".torrent")
+        print(f"{C['c']}{C['b']}▶ seeding{C['x']} {name}")
+        info = build_torrent(seed_target, name, base, tor)
+        is_dir = os.path.isdir(seed_target)
+        direct = base + name + ("/" if is_dir else "")
+        qr_text = direct
+    else:
+        info = None
+        qr_text = public if (public and share) else None
+
+    qr_lines, qr_width = (qr_data(qr_text) if (qr_text and do_qr) else (None, 0))
+
+    def render(cols):
+        L = []
+        if seed_target:
+            L += wrap_lines(f"{C['c']}{C['b']}▶ seeding{C['x']} {name}", cols, indent="")
+            L.append("")
+            L += wrap_lines("Direct link — any device, just a browser:", cols, color=C['b'])
+            L += link_line(direct)
+            if info:
+                L.append(""); L += wrap_lines(".torrent — resumable, verifies integrity:", cols, color=C['b'])
+                L += link_line(f"{base}{name}.torrent")
+                L.append(""); L += wrap_lines("Magnet — paste into a torrent app:", cols, color=C['b'])
+                L += link_line(info['magnet'], color="g")
+            L.append("")
+            if public:
+                L += wrap_lines("Served through the public tunnel, so this works off your "
+                                "network / through mobile NAT — while serve is running.", cols, color=C['d'])
+            else:
+                L += wrap_lines("No public tunnel — only devices on your Wi-Fi can fetch this.", cols, color=C['y'])
+        else:
+            L += wrap_lines(f"{C['c']}{C['b']}▶ serving{C['x']} {directory}", cols, indent="")
+            L.append("")
+            L += wrap_lines("local:", cols, color=C['b']); L += link_line(local)
+            if ip:
+                L += wrap_lines("network:", cols, color=C['b']); L += link_line(f"http://{ip}:{port}/")
+            if public:
+                L += wrap_lines("public — anyone, anywhere:", cols, color=C['b']); L += link_line(public, color="g")
+            L += wrap_lines("live reload on", cols, color=C['d'])
+        # QR, only if it fits this width
+        if qr_lines:
+            L.append("")
+            if qr_width <= cols:
+                L += wrap_lines("scan the QR:", cols, color=C['d'])
+                L += qr_lines
+            else:
+                L += wrap_lines("(terminal too narrow for the QR — use the link above, "
+                                "or zoom out / widen the window)", cols, color=C['d'])
+        L.append("")
+        L += wrap_lines("Ctrl-C to stop", cols, color=C['d'])
+        return L
+
+    screen = Screen()
+    need_redraw = [False]
+    def redraw():
+        c = term_cols()
+        screen.draw(render(c), c)
+    def on_winch(*_):
+        need_redraw[0] = True   # just flag it; the loop does the actual drawing
+    redraw()
+    if screen.tty:
+        try: signal.signal(signal.SIGWINCH, on_winch)   # reflow on terminal resize
+        except (ValueError, OSError, AttributeError): pass
+
+    # open a browser
+    target_url = public if (share and public and not seed_target) else (None if seed_target else local)
+    if open_browser and target_url and shutil.which("termux-open-url"):
+        try: subprocess.Popen(["termux-open-url", target_url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError: pass
+
+    try:
+        while True:
+            if need_redraw[0]:
+                need_redraw[0] = False
+                redraw()
+            time.sleep(0.2)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try: signal.signal(signal.SIGWINCH, signal.SIG_DFL)
+        except (ValueError, OSError, AttributeError): pass
+        if tunnel:
+            try: tunnel.terminate()
+            except Exception: pass
+        try: httpd.shutdown()
+        except Exception: pass
+        if staging:
+            shutil.rmtree(staging, ignore_errors=True)
+        print(f"\n{C['c']}■ stopped{C['x']}")
+
+if __name__ == "__main__":
+    main()

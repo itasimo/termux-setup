@@ -1,0 +1,27 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# ytm — yt-dlp download menu. Picks a format with fzf, saves to your Downloads.
+#   ytm <url>     or     ytm   (it will ask for the URL)
+url="${1:-}"
+[ -z "$url" ] && read -rp "URL: " url
+[ -z "$url" ] && exit 0
+
+dest=~/storage/downloads
+[ -d "$dest" ] || dest="$PWD"
+
+fmt=$(printf '%s\n' \
+  'audio — mp3 + cover' \
+  'video — best quality' \
+  'video — 1080p max' \
+  'video — 720p max' \
+  'playlist — audio mp3' \
+  | fzf --prompt="format> " --header="saving to ${dest/#$HOME/~}") || exit 0
+
+out="$dest/%(title)s.%(ext)s"
+case "$fmt" in
+  'audio — mp3 + cover') yt-dlp -x --audio-format mp3 --embed-thumbnail -o "$out" "$url" ;;
+  'video — best quality') yt-dlp -o "$out" "$url" ;;
+  'video — 1080p max')   yt-dlp -S "res:1080,ext" -o "$out" "$url" ;;
+  'video — 720p max')    yt-dlp -S "res:720,ext"  -o "$out" "$url" ;;
+  'playlist — audio mp3') yt-dlp -x --audio-format mp3 --embed-thumbnail --yes-playlist \
+                            -o "$dest/%(playlist)s/%(title)s.%(ext)s" "$url" ;;
+esac

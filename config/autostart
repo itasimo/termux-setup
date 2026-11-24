@@ -1,0 +1,4 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Runs once per interactive shell (sourced from ~/.zshrc).
+printf '\e[4 q'                                       # underline cursor
+bash "$HOME/.config/termux-themes/theme" greet        # greeting from active theme

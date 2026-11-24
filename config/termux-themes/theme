@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# Termux theme switcher. Run `theme help` for usage.
+#
+# A theme is a folder in themes/ containing any of:
+#   colors.properties  terminal colors          (falls back to default's)
+#   font.ttf           terminal font            (falls back to default's)
+#   theme.zsh          prompt / shell styling   (sourced by every new shell)
+#   greeting.sh        shown when Termux opens
+
+set -euo pipefail
+
+ROOT="${TERMUX_THEMES:-$HOME/.config/termux-themes}"
+THEMES="$ROOT/themes"
+CURRENT_FILE="$ROOT/current"
+CURRENT_FONT_FILE="$ROOT/current-font"
+TERMUX_DIR="$HOME/.termux"
+FONTS_DIR="$HOME/.fonts"
+
+current() { cat "$CURRENT_FILE" 2>/dev/null || echo default; }
+die() { printf '\e[31m✗\e[0m %s\n' "$*" >&2; exit 1; }
+ok()  { printf '\e[32m✓\e[0m %s\n' "$*"; }
+
+require_theme() {
+  [[ -n "${1:-}" ]] || die "missing theme name"
+  [[ -d "$THEMES/$1" ]] || die "no theme called '$1' (see: theme list)"
+}
+
+# Use the theme's file if it has one, otherwise default's
+pick() { [[ -f "$THEMES/$1/$2" ]] && echo "$THEMES/$1/$2" || echo "$THEMES/default/$2"; }
+
+cmd_list() {
+  local cur; cur=$(current)
+  for d in "$THEMES"/*/; do
+    local n; n=$(basename "$d")
+    if [[ "$n" == "$cur" ]]; then printf ' \e[35m●\e[0m \e[1m%s\e[0m\n' "$n"
+    else printf ' \e[2m○\e[0m %s\n' "$n"; fi
+  done
+}
+
+cmd_set() {
+  require_theme "$1"
+  cp "$(pick "$1" colors.properties)" "$TERMUX_DIR/colors.properties"
+  # Font is an independent axis (see `theme font`). Only change it if THIS
+  # theme ships its own font.ttf — otherwise keep the font you picked.
+  [[ -f "$THEMES/$1/font.ttf" ]] && cp "$THEMES/$1/font.ttf" "$TERMUX_DIR/font.ttf"
+  echo "$1" > "$CURRENT_FILE"
+  command -v termux-reload-settings >/dev/null && termux-reload-settings
+  # tmux styles its bar with palette indices, so it follows the theme — nudge it
+  # to repaint right away instead of waiting for the next status refresh.
+  command -v tmux >/dev/null && tmux refresh-client -S 2>/dev/null
+  ok "theme set to '$1'"
+}
+
+# Fonts live in ~/.fonts/*.ttf|otf and are independent of the color theme.
+cmd_font() {
+  local sel="${1:-}" curf b match=""
+  curf=$(cat "$CURRENT_FONT_FILE" 2>/dev/null || echo "")
+  local fonts=()
+  mapfile -t fonts < <(find "$FONTS_DIR" -maxdepth 1 \( -iname '*.ttf' -o -iname '*.otf' \) 2>/dev/null | sort)
+  [[ ${#fonts[@]} -gt 0 ]] || die "no fonts in $FONTS_DIR"
+  if [[ -z "$sel" ]]; then
+    for f in "${fonts[@]}"; do
+      b=$(basename "$f")
+      # mark the one that matches the font actually installed in ~/.termux
+      if cmp -s "$f" "$TERMUX_DIR/font.ttf"; then printf ' \e[35m●\e[0m %s\n' "${b%.*}"
+      else printf ' \e[2m○\e[0m %s\n' "${b%.*}"; fi
+    done
+    return
+  fi
+  for f in "${fonts[@]}"; do
+    b=$(basename "$f")
+    [[ "${b%.*}" == "$sel" || "${b,,}" == *"${sel,,}"* ]] && { match="$f"; break; }
+  done
+  [[ -n "$match" ]] || die "no font matching '$sel' (see: theme font)"
+  cp "$match" "$TERMUX_DIR/font.ttf"
+  basename "$match" > "$CURRENT_FONT_FILE"
+  command -v termux-reload-settings >/dev/null && termux-reload-settings
+  ok "font set to $(basename "${match%.*}")"
+}
+
+cmd_new() {
+  local name="${1:-}" from="${2:-default}"
+  [[ -n "$name" ]] || die "usage: theme new <name> [copy-from]"
+  [[ "$name" =~ ^[a-zA-Z0-9._-]+$ ]] || die "use only letters, numbers, - _ ."
+  [[ ! -e "$THEMES/$name" ]] || die "theme '$name' already exists"
+  require_theme "$from"
+  mkdir -p "$THEMES/$name"
+  # Copy everything except the font (big; falls back to default's anyway)
+  for f in colors.properties theme.zsh greeting.sh; do
+    [[ -f "$THEMES/$from/$f" ]] && cp "$THEMES/$from/$f" "$THEMES/$name/"
+  done
+  ok "created $THEMES/$name (copied from '$from')"
+  echo "  edit its files, then run: theme set $name"
+}
+
+cmd_remove() {
+  require_theme "$1"
+  [[ "$1" != default ]] || die "the default theme can't be removed"
+  [[ "$1" != "$(current)" ]] || die "'$1' is active; switch to another theme first"
+  rm -rf "${THEMES:?}/$1"
+  ok "removed '$1'"
+}
+
+cmd_greet() {
+  local g; g=$(pick "$(current)" greeting.sh)
+  [[ -f "$g" ]] && bash "$g"
+}
+
+# Greeting styles: a theme's greeting.sh lists them in its header comments
+# as "#   <name>  <description>" and reads the choice from greeting.style.
+cmd_style() {
+  local t g styles cur
+  t=$(current); g="$THEMES/$t/greeting.sh"
+  [[ -f "$g" ]] || die "theme '$t' has no greeting"
+  styles=$(grep -oE '^#   [a-z0-9_-]+  ' "$g" | awk '{print $2}')
+  [[ -n "$styles" ]] || die "theme '$t' has only one greeting style"
+  if [[ -z "${1:-}" ]]; then
+    cur=$(cat "$THEMES/$t/greeting.style" 2>/dev/null || echo "$(head -1 <<<"$styles")")
+    for s in $styles; do
+      [[ "$s" == "$cur" ]] && printf ' \e[35m●\e[0m \e[1m%s\e[0m\n' "$s" || printf ' \e[2m○\e[0m %s\n' "$s"
+    done
+    return
+  fi
+  grep -qx "$1" <<<"$styles" || die "no style '$1' (options: $(echo $styles))"
+  echo "$1" > "$THEMES/$t/greeting.style"
+  cmd_greet
+}
+
+cmd_help() {
+  cat <<EOF
+theme                     list themes (● = active)
+theme set <name>          switch theme (open a new session to update the prompt everywhere)
+theme default             go back to the original look
+theme new <name> [from]   create a theme by copying another (default: 'default')
+theme edit [name]         open a theme's folder in \$EDITOR (default: active theme)
+theme remove <name>       delete a theme
+theme greet               show the active theme's greeting
+theme style [name]        list / switch the greeting's style (e.g. city, image)
+theme font [name]         list / switch the terminal font (independent of colors)
+theme current             print the active theme's name
+
+Themes live in: $THEMES
+EOF
+}
+
+case "${1:-list}" in
+  list|ls)        cmd_list ;;
+  set|use)        cmd_set "${2:-}" ;;
+  default|reset)  cmd_set default ;;
+  new|create)     cmd_new "${2:-}" "${3:-}" ;;
+  edit)           n="${2:-$(current)}"; require_theme "$n"; cd "$THEMES/$n" && "${EDITOR:-nvim}" . ;;
+  remove|rm)      cmd_remove "${2:-}" ;;
+  greet)          cmd_greet ;;
+  style)          cmd_style "${2:-}" ;;
+  font)           cmd_font "${2:-}" ;;
+  current)        current ;;
+  help|-h|--help) cmd_help ;;
+  *)              cmd_set "$1" ;;   # `theme <name>` is shorthand for `theme set <name>`
+esac

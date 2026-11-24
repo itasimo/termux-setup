@@ -1,0 +1,11 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# sshm — fuzzy-pick an SSH host from ~/.ssh/config and connect.
+#   sshm        connect with ssh
+#   sshm -m     connect with mosh (roams across network changes)
+cfg=~/.ssh/config
+hosts=$(grep -iE '^[[:space:]]*Host[[:space:]]' "$cfg" 2>/dev/null \
+  | awk '{for(i=2;i<=NF;i++)print $i}' | grep -vE '[*?]' | sort -u)
+[ -z "$hosts" ] && { echo "no hosts in ~/.ssh/config"; exit 1; }
+sel=$(printf '%s\n' $hosts | fzf --prompt="connect> " --header="Enter to connect") || exit 0
+if [ "${1:-}" = "-m" ] || [ "${1:-}" = "mosh" ]; then exec mosh "$sel"; fi
+exec ssh "$sel"

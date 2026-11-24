@@ -1,0 +1,486 @@
+#!/data/data/com.termux/files/usr/bin/python
+"""nightwatch — a low-power, full-screen screensaver for Termux.
+
+Leave it running when the tablet is idle. It shows a big clock, the date, a
+twinkling starfield + crescent moon, and live info: battery, weather, moon &
+sun, system load and your stocks — all from free, keyless APIs.
+
+Its colours are taken from your ACTIVE Termux theme (~/.termux/colors.properties)
+and reload live, so it matches whatever theme you switch to.
+
+  nightwatch            run it (Ctrl-C to quit)
+  nightwatch --no-net   clock + battery + system only, no network calls
+
+It uses the alternate screen buffer (restored on exit), repaints about once a
+second (mostly sleeping) and hits the network only every few minutes.
+
+Config (optional): ~/.config/termux-tools/nightwatch.conf, KEY=VALUE lines:
+  STOCKS=NVDA,LITE      tickers to track (Yahoo symbols)
+  LAT=45.46             fixed latitude  (skip IP geolocation)
+  LON=9.19              fixed longitude
+  CITY=Milano           label to show for the weather
+"""
+import os, sys, time, json, math, signal, threading, datetime, subprocess
+import urllib.request, random
+
+CONF = os.path.expanduser("~/.config/termux-tools/nightwatch.conf")
+COLORS = os.path.expanduser("~/.termux/colors.properties")
+RESET = "\x1b[0m"
+
+# Call of the Night values, used only as a fallback if a theme key is missing.
+FALLBACK = {
+ "background": "#0d0b1e", "foreground": "#e6dcf5",
+ "color0": "#1a1633", "color8": "#4a4270", "color1": "#ff4f7b", "color9": "#ff7a9c",
+ "color2": "#7fe0c3", "color10": "#a2f0d8", "color3": "#ffd98a", "color11": "#ffe9b0",
+ "color4": "#7a8cff", "color12": "#a3b0ff", "color5": "#c27bff", "color13": "#dba8ff",
+ "color6": "#5ee0f0", "color14": "#9cf0fa", "color7": "#cfc6e8", "color15": "#f5f0ff",
+}
+
+def _hex(h):
+    h = h.lstrip("#")
+    return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+def _lerp(a, b, t):
+    return tuple(round(a[i] + (b[i] - a[i]) * t) for i in range(3))
+def _esc(t):
+    return f"\x1b[38;2;{t[0]};{t[1]};{t[2]}m"
+
+def load_palette():
+    """Build nightwatch's palette from the active theme's colour file."""
+    p = dict(FALLBACK)
+    try:
+        with open(COLORS) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    p[k.strip()] = v.strip()
+    except OSError:
+        pass
+    bg = _hex(p.get("background", FALLBACK["background"]))
+    fg = _hex(p.get("foreground", FALLBACK["foreground"]))
+    def col(*keys):
+        for k in keys:
+            if p.get(k):
+                return _esc(_hex(p[k]))
+        return _esc(fg)
+    clock_rgb = _hex(p.get("color6") or p.get("color4") or p.get("foreground"))
+    return {
+        "bg": bg, "fg": fg,
+        "text":  col("foreground", "color7"),
+        "moon":  col("color3", "color11"),
+        "cool":  col("color6", "color14", "color4"),
+        "violet":col("color5", "color13"),
+        "dim":   col("color8", "color0"),
+        "up":    col("color2", "color10"),
+        "down":  col("color1", "color9"),
+        # a vertical glow for the clock: bright at the top, fading toward bg
+        "clock": [_esc(_lerp(clock_rgb, bg, t)) for t in (0.0, 0.08, 0.18, 0.30, 0.44)],
+        # star depth tiers interpolated from background→foreground (always on-theme)
+        "stars": [_esc(_lerp(bg, fg, t)) for t in (0.30, 0.48, 0.66, 0.90)],
+        "accent":[col("color4"), col("color5"), col("color6")],
+    }
+
+PAL = load_palette()
+
+# ── big 5-row block font ─────────────────────────────────────────────────────
+FONT = {
+ '0': ["███","█ █","█ █","█ █","███"], '1': ["  █","  █","  █","  █","  █"],
+ '2': ["███","  █","███","█  ","███"], '3': ["███","  █","███","  █","███"],
+ '4': ["█ █","█ █","███","  █","  █"], '5': ["███","█  ","███","  █","███"],
+ '6': ["███","█  ","███","█ █","███"], '7': ["███","  █","  █","  █","  █"],
+ '8': ["███","█ █","███","█ █","███"], '9': ["███","█ █","███","  █","███"],
+ ':': ["   "," ■ ","   "," ■ ","   "], ' ': ["   ","   ","   ","   ","   "],
+}
+def big(s):
+    rows = ["", "", "", "", ""]
+    for i, ch in enumerate(s):
+        g = FONT.get(ch, FONT[' '])
+        for r in range(5):
+            rows[r] += g[r] + (" " if i < len(s) - 1 else "")
+    return rows
+
+MOON_ART = [" ▄▄▄▄", "▄██▀▀", "██   ", "▀██▄▄", " ▀▀▀▀"]
+STAR_GLYPHS = {0: "·.", 1: "·∙⋆", 2: "⋆✧+", 3: "✦✺*"}   # dim→bright glyph sets
+
+# ── shared live data ─────────────────────────────────────────────────────────
+DATA = {"battery": None, "weather": None, "geo": None, "stocks": {}, "sys": None, "net": None}
+STOP = threading.Event()
+NO_NET = False
+
+def load_conf():
+    cfg = {"STOCKS": "NVDA,LITE"}
+    try:
+        with open(CONF) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    cfg[k.strip().upper()] = v.strip()
+    except OSError:
+        pass
+    return cfg
+
+def http_json(url, headers=None, timeout=12):
+    req = urllib.request.Request(url, headers=headers or {"User-Agent": "nightwatch/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+# ── fetchers ─────────────────────────────────────────────────────────────────
+def fetch_battery():
+    try:
+        out = subprocess.run(["termux-battery-status"], capture_output=True, text=True, timeout=8)
+        if out.returncode == 0:
+            DATA["battery"] = json.loads(out.stdout)
+    except Exception:
+        pass
+
+def fetch_system():
+    # Each field is independent: on Android some /proc files are blocked by
+    # SELinux (loadavg, uptime), so we keep whatever we can read.
+    d = {}
+    try:
+        mem = {}
+        with open("/proc/meminfo") as f:
+            for line in f:
+                k, _, v = line.partition(":")
+                mem[k.strip()] = int(v.strip().split()[0])
+        d["total"] = mem["MemTotal"] / 1048576.0
+        d["used"] = d["total"] - mem.get("MemAvailable", mem.get("MemFree", 0)) / 1048576.0
+    except Exception: pass
+    try:
+        st = os.statvfs(os.path.expanduser("~"))
+        d["disk"] = st.f_bavail * st.f_frsize / 1e9
+    except Exception: pass
+    try: d["load"] = open("/proc/loadavg").read().split()[0]
+    except Exception: pass
+    try: d["cpu"] = os.cpu_count()
+    except Exception: pass
+    if d:
+        DATA["sys"] = d
+
+def fetch_net():
+    try:
+        out = subprocess.run(["termux-wifi-connectioninfo"], capture_output=True, text=True, timeout=8)
+        if out.returncode == 0:
+            j = json.loads(out.stdout)
+            ssid = (j.get("ssid") or "").strip('"')
+            if ssid and ssid not in ("<unknown ssid>", ""):
+                DATA["net"] = {"ssid": ssid, "rssi": j.get("rssi"), "ip": j.get("ip"),
+                               "speed": j.get("link_speed_mbps"), "freq": j.get("frequency_mhz")}
+            else:
+                DATA["net"] = None
+    except Exception:
+        pass
+
+def fetch_geo(cfg):
+    if cfg.get("LAT") and cfg.get("LON"):
+        DATA["geo"] = {"lat": float(cfg["LAT"]), "lon": float(cfg["LON"]), "city": cfg.get("CITY", "")}
+        return
+    try:
+        d = http_json("http://ip-api.com/json/?fields=status,city,lat,lon")
+        if d.get("lat") is not None:
+            DATA["geo"] = {"lat": d["lat"], "lon": d["lon"], "city": d.get("city", "")}
+    except Exception:
+        pass
+
+WMO = {0:("Clear","☾"),1:("Mainly clear","☾"),2:("Partly cloudy","☁"),3:("Overcast","☁"),
+ 45:("Fog","≋"),48:("Rime fog","≋"),51:("Light drizzle","☂"),53:("Drizzle","☂"),55:("Drizzle","☂"),
+ 61:("Light rain","☂"),63:("Rain","☂"),65:("Heavy rain","☂"),66:("Freezing rain","☂"),67:("Freezing rain","☂"),
+ 71:("Light snow","❄"),73:("Snow","❄"),75:("Heavy snow","❄"),77:("Snow grains","❄"),
+ 80:("Rain showers","☂"),81:("Rain showers","☂"),82:("Heavy showers","☂"),85:("Snow showers","❄"),86:("Snow showers","❄"),
+ 95:("Thunderstorm","⚡"),96:("Thunderstorm","⚡"),99:("Thunderstorm","⚡")}
+
+def _parse_iso(s):
+    try: return datetime.datetime.fromisoformat(s)
+    except Exception: return None
+
+def fetch_weather():
+    g = DATA.get("geo")
+    if not g: return
+    try:
+        url = (f"https://api.open-meteo.com/v1/forecast?latitude={g['lat']}&longitude={g['lon']}"
+               "&current=temperature_2m,weather_code,is_day,relative_humidity_2m,apparent_temperature"
+               "&daily=sunrise,sunset&forecast_days=1&timezone=auto")
+        d = http_json(url); cur = d["current"]; daily = d.get("daily", {})
+        DATA["weather"] = {
+            "temp": cur["temperature_2m"], "feels": cur.get("apparent_temperature"),
+            "code": cur["weather_code"], "hum": cur.get("relative_humidity_2m"),
+            "is_day": cur.get("is_day"), "city": g.get("city", ""),
+            "sunrise": _parse_iso((daily.get("sunrise") or [None])[0]),
+            "sunset": _parse_iso((daily.get("sunset") or [None])[0]),
+        }
+    except Exception:
+        pass
+
+def fetch_stocks(symbols):
+    for sym in symbols:
+        try:
+            url = f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?interval=1d&range=5d"
+            m = http_json(url, headers={"User-Agent": "Mozilla/5.0"})["chart"]["result"][0]["meta"]
+            price = m.get("regularMarketPrice"); prev = m.get("chartPreviousClose") or m.get("previousClose")
+            chg = ((price - prev) / prev * 100) if (price and prev) else None
+            DATA["stocks"][sym] = {"price": price, "chg": chg}
+        except Exception:
+            DATA["stocks"].setdefault(sym, {"price": None, "chg": None})
+
+def data_thread(cfg, use_net):
+    symbols = [s.strip().upper() for s in cfg["STOCKS"].split(",") if s.strip()]
+    nxt = {"battery": 0, "sys": 0, "net": 0, "weather": 0, "stocks": 0}
+    if use_net:
+        fetch_geo(cfg)
+    while not STOP.is_set():
+        now = time.time()
+        if now >= nxt["battery"]: fetch_battery(); nxt["battery"] = now + 30
+        if now >= nxt["sys"]:     fetch_system();  nxt["sys"] = now + 5
+        if now >= nxt["net"]:     fetch_net();     nxt["net"] = now + 60
+        if use_net and now >= nxt["weather"]: fetch_weather(); nxt["weather"] = now + 900
+        if use_net and now >= nxt["stocks"]:  fetch_stocks(symbols); nxt["stocks"] = now + 180
+        STOP.wait(2)
+
+# ── moon phase & helpers ─────────────────────────────────────────────────────
+def moon_phase(dt):
+    ref = datetime.datetime(2000, 1, 6, 18, 14)
+    age = ((dt - ref).total_seconds() / 86400.0) % 29.530588853
+    f = age / 29.530588853
+    illum = round((1 - math.cos(2 * math.pi * f)) * 50)
+    name = ("New moon" if f < .03 or f > .97 else "Waxing crescent" if f < .22 else
+            "First quarter" if f < .28 else "Waxing gibbous" if f < .47 else
+            "Full moon" if f < .53 else "Waning gibbous" if f < .72 else
+            "Last quarter" if f < .78 else "Waning crescent")
+    return name, illum
+
+def hm(td):
+    m = int(td.total_seconds() // 60)
+    return f"{m//60}h{m%60:02d}m"
+
+QUOTES = [
+ "The night is still young — let's not waste it.",
+ "Daylight is for sleeping. The stars are out now.",
+ "Stay up a little longer. The dark is ours.",
+ "Everything looks softer by moonlight.",
+ "No one's awake but us and the sky.",
+ "The city sleeps; the night breathes.",
+]
+
+# ── screen buffer ────────────────────────────────────────────────────────────
+class Buf:
+    def __init__(self, w, h):
+        self.w, self.h = w, h
+        self.ch = [[" "] * w for _ in range(h)]
+        self.co = [[None] * w for _ in range(h)]
+    def put(self, x, y, s, color=None):
+        if not (0 <= y < self.h): return
+        for i, c in enumerate(s):
+            xx = x + i
+            if 0 <= xx < self.w:
+                self.ch[y][xx] = c; self.co[y][xx] = color
+    def center(self, y, s, color=None):
+        if len(s) > self.w: s = s[:self.w]
+        self.put((self.w - len(s)) // 2, y, s, color)
+    def segs(self, y, segments, gap=3):
+        total = sum(len(t) for t, _ in segments) + gap * (len(segments) - 1)
+        x = (self.w - total) // 2
+        for t, c in segments:
+            self.put(x, y, t, c); x += len(t) + gap
+    def render(self):
+        rows = []
+        for y in range(self.h):
+            out, cur = [], None
+            for x in range(self.w):
+                col = self.co[y][x]
+                if col != cur:
+                    out.append(col or RESET); cur = col
+                out.append(self.ch[y][x])
+            out.append(RESET)
+            rows.append("".join(out))
+        return "\x1b[H" + "\r\n".join(rows)
+
+def make_stars(w, h):
+    n = max(8, (w * h) // 48)
+    stars = []
+    for _ in range(n):
+        x = random.randint(0, max(0, w - 2)); y = random.randint(0, h - 1)
+        tier = random.choices([0, 1, 2, 3], weights=[48, 30, 16, 6])[0]
+        stars.append([x, y, tier, random.choice(STAR_GLYPHS[tier])])
+    return stars
+
+def term_size():
+    try:
+        s = os.get_terminal_size(sys.stdout.fileno()); return s.columns, s.lines
+    except OSError:
+        return 80, 24
+
+# ── drawing ──────────────────────────────────────────────────────────────────
+def draw(buf, stars):
+    w, h = buf.w, buf.h
+    now = datetime.datetime.now()
+
+    # starfield with gentle twinkle (occasionally bump a star's brightness tier)
+    for s in stars:
+        x, y, tier, glyph = s
+        t = tier
+        if random.random() < 0.06:
+            t = min(3, tier + 1)
+        buf.put(x, y, glyph, PAL["stars"][t])
+    # a sprinkle of accent-coloured stars for life
+    if stars:
+        for s in random.sample(stars, max(1, len(stars) // 25)):
+            buf.put(s[0], s[1], s[3], random.choice(PAL["accent"]))
+
+    # crescent moon, top-right
+    if w >= 40 and h >= 12:
+        for i, ln in enumerate(MOON_ART):
+            buf.put(w - 9, 1 + i, ln, PAL["moon"])
+
+    # big clock with a soft top-to-bottom glow (steady colour, no blinking)
+    clock = big(now.strftime("%H:%M"))
+    cw = max(len(r) for r in clock)
+    cx = (w - cw) // 2
+    cy = max(1, h // 2 - 7)
+    for i, row in enumerate(clock):
+        buf.put(cx, cy + i, row, PAL["clock"][i])
+    y = cy + 6
+    dfmt = ("%A %d %B %Y   ·   %H:%M:%S" if w >= 52 else
+            "%a %d %b %Y · %H:%M:%S" if w >= 34 else "%H:%M:%S")
+    buf.center(y, now.strftime(dfmt), PAL["text"])
+    y += 2
+
+    # ── info panel ──
+    rows = []            # list of ('c', text, color) or ('s', segments)
+    b = DATA.get("battery")
+    if b:
+        pct = b.get("percentage"); st = (b.get("status") or "").lower()
+        temp = b.get("temperature"); plug = (b.get("plugged") or "")
+        charging = st == "charging" or (plug.endswith("PLUGGED") and st != "discharging")
+        bar = bat_bar(pct)
+        txt = (f"{bar} {pct}%  ·  {temp:.1f}°C  ·  {'charging' if charging else st}"
+               if w >= 40 else f"{pct}% · {temp:.0f}°C")
+        rows.append(("c", txt, PAL["moon"] if charging else PAL["text"]))
+
+    name, illum = moon_phase(now)
+    moon_txt = f"☾ {name} · {illum}% lit"
+    wx = DATA.get("weather")
+    if wx and wx.get("sunrise") and wx.get("sunset"):
+        sr, ss = wx["sunrise"], wx["sunset"]
+        if sr <= now <= ss:
+            moon_txt += f"   ·   ☀ sets in {hm(ss - now)}"
+        else:
+            nxt_rise = sr if now < sr else sr + datetime.timedelta(days=1)
+            moon_txt += f"   ·   ☀ rises in {hm(nxt_rise - now)}"
+    rows.append(("c", moon_txt, PAL["cool"]))
+
+    if wx:
+        desc, ic = WMO.get(wx["code"], ("—", "·"))
+        city = (" · " + wx["city"]) if wx.get("city") else ""
+        feels = f" · feels {wx['feels']:.0f}°" if wx.get("feels") is not None else ""
+        rows.append(("c", f"{ic} {wx['temp']:.0f}°C · {desc}{city} · {wx['hum']}%{feels}", PAL["cool"]))
+    elif not NO_NET and DATA.get("geo") is None:
+        rows.append(("c", "locating…", PAL["dim"]))
+
+    sysd = DATA.get("sys")
+    if sysd:
+        parts = []
+        if "used" in sysd: parts.append(f"RAM {sysd['used']:.1f}/{sysd['total']:.1f}G")
+        if "disk" in sysd: parts.append(f"disk {sysd['disk']:.0f}G free")
+        if "load" in sysd: parts.append(f"load {sysd['load']}")
+        if "cpu" in sysd:  parts.append(f"{sysd['cpu']} cpu")
+        if parts:
+            rows.append(("c", " · ".join(parts), PAL["violet"]))
+
+    net = DATA.get("net")
+    if net:
+        rssi = net.get("rssi")
+        bars = signal_bars(rssi)
+        band = "5G" if (net.get("freq") or 0) >= 4000 else "2.4G"
+        extra = f" · {net['speed']}Mbps" if net.get("speed") else ""
+        rows.append(("c", f"{bars} {net['ssid']} · {band}{extra} · {net.get('ip','')}", PAL["cool"]))
+
+    st = DATA.get("stocks") or {}
+    if st:
+        segs = []
+        for sym, d in st.items():
+            if d.get("price") is None:
+                segs.append((f"{sym} —", PAL["dim"])); continue
+            up = (d["chg"] or 0) >= 0
+            arrow = "▲" if up else "▼"
+            chg = f" {arrow}{abs(d['chg']):.1f}%" if d["chg"] is not None else ""
+            segs.append((f"{sym} {d['price']:.2f}{chg}", PAL["up"] if up else PAL["down"]))
+        rows.append(("s", segs, None))
+
+    # measure panel width and draw framing rules around the rows
+    def seg_len(r):
+        return len(r[1]) if r[0] == "c" else sum(len(t) for t, _ in r[1]) + 3 * (len(r[1]) - 1)
+    pw = min(w - 2, max([seg_len(r) for r in rows], default=10) + 6)
+    pw = max(pw, 12)
+    rx = (w - pw) // 2
+    rule = "─" * pw
+    buf.put(rx, y, rule, PAL["dim"]); buf.put(rx + pw // 2, y, "✦", PAL["moon"]); y += 2
+    for r in rows:
+        if r[0] == "c":
+            buf.center(y, r[1], r[2])
+        else:
+            buf.segs(y, r[1])
+        y += 1
+    y += 1
+    buf.put(rx, y, rule, PAL["dim"]); y += 1
+
+    # quote near the bottom
+    q = QUOTES[now.hour % len(QUOTES)]
+    if h - 2 > y:
+        buf.center(h - 2, q, PAL["dim"])
+    buf.put(2, h - 1, "Ctrl-C to exit", PAL["dim"])
+
+def bat_bar(pct):
+    if pct is None: return "▕----▏"
+    fill = round((pct or 0) / 100 * 6)
+    return "▕" + "█" * fill + "·" * (6 - fill) + "▏"
+
+def signal_bars(rssi):
+    if rssi is None: return "▁▁▁▁"
+    n = 4 if rssi >= -55 else 3 if rssi >= -65 else 2 if rssi >= -75 else 1
+    levels = "▁▃▅▇"
+    return "".join(levels[i] if i < n else "·" for i in range(4))
+
+# ── main ─────────────────────────────────────────────────────────────────────
+def main():
+    global NO_NET, PAL
+    NO_NET = ("--no-net" in sys.argv) or ("-N" in sys.argv)
+    if "-h" in sys.argv or "--help" in sys.argv:
+        print(__doc__); return
+    if not sys.stdout.isatty():
+        print("nightwatch needs a terminal."); return
+
+    cfg = load_conf()
+    threading.Thread(target=data_thread, args=(cfg, not NO_NET), daemon=True).start()
+
+    resized = [True]
+    signal.signal(signal.SIGWINCH, lambda *_: resized.__setitem__(0, True))
+
+    sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[2J")   # alt screen, hide cursor, clear
+    sys.stdout.flush()
+    buf = None; stars = []; tick = 0
+    try:
+        while True:
+            if resized[0]:
+                w, h = term_size()
+                buf = Buf(w, h); stars = make_stars(w, h)
+                sys.stdout.write("\x1b[2J"); resized[0] = False
+            else:
+                buf = Buf(buf.w, buf.h)
+            if tick % 5 == 0:            # reload theme colours live
+                PAL = load_palette()
+            draw(buf, stars); tick += 1
+            try:
+                sys.stdout.write(buf.render()); sys.stdout.flush()
+            except (BrokenPipeError, ValueError):
+                break
+            time.sleep(1)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        STOP.set()
+        sys.stdout.write("\x1b[?25h\x1b[?1049l")      # show cursor, leave alt screen
+        sys.stdout.flush()
+
+if __name__ == "__main__":
+    main()

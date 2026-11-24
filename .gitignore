@@ -1,0 +1,13 @@
+# Node deps are installed by install.sh, not committed
+config/termux-tools/lib/node_modules/
+
+# caches / state
+**/__pycache__/
+*.pyc
+*.log
+config/termux-themes/current
+config/termux-themes/current-font
+config/termux-tools/mosquitto.conf
+
+# installer backups (never created inside the repo, but just in case)
+.termux-setup-backup/
