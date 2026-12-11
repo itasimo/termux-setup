@@ -39,7 +39,7 @@ if pkg install -y $CORE >/dev/null 2>&1; then ok "core packages"; else
     && ok "core packages" || warn "some core packages failed — re-run after 'pkg update'"
 fi
 # nice-to-haves used by individual tools (best effort — not all exist everywhere)
-EXTRA="chafa eza zoxide fd croc rclone yt-dlp lazygit btop mosquitto socat picocom tealdeer"
+EXTRA="chafa eza zoxide fd croc rclone yt-dlp lazygit btop mosquitto socat picocom tealdeer zip"
 for p in $EXTRA; do
   pkg install -y "$p" >/dev/null 2>&1 && ok "$p" || warn "skipped $p (optional)"
 done

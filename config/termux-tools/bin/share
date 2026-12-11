@@ -1,0 +1,58 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# share — open Android's share sheet to SEND a file (or folder) to someone.
+# Like `open`, but it fires the "Send/Share" chooser (WhatsApp, email, Bluetooth,
+# Nearby Share, Telegram, …) instead of just viewing the file.
+#
+#   share report.pdf              send one file
+#   share ~/photos                zip the folder, then send the zip
+#   share a.jpg b.jpg notes.txt   zip several items, then send
+#
+# A folder or multiple items are packed into a .zip in $TMPDIR first.
+set -euo pipefail
+
+if ! command -v termux-open >/dev/null 2>&1; then
+  echo "share: needs 'termux-open' (pkg install termux-api) and the Termux:API app." >&2
+  exit 1
+fi
+if [ "$#" -lt 1 ] || [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+  echo "usage: share <file|folder> [more files/folders...]"; exit 0
+fi
+
+send() { termux-open --send --chooser "$1"; }
+
+# single existing file → send as-is
+if [ "$#" -eq 1 ] && [ -f "$1" ]; then
+  send "$1"
+  echo "→ sharing $(basename "$1")"
+  exit 0
+fi
+
+# otherwise pack a zip (folder, or several items)
+for a in "$@"; do
+  [ -e "$a" ] || { echo "share: not found: $a" >&2; exit 1; }
+done
+out="${TMPDIR:-/tmp}/share-$(date +%Y%m%d-%H%M%S)-$$.zip"
+rm -f "$out"
+
+# is any argument a directory?
+has_dir=0; for a in "$@"; do [ -d "$a" ] && has_dir=1; done
+
+if command -v zip >/dev/null 2>&1; then
+  if [ "$#" -eq 1 ] && [ -d "$1" ]; then          # single folder: keep its name at the root
+    ( cd "$(dirname "$1")" && zip -r -q "$out" "$(basename "$1")" )
+  elif [ "$has_dir" -eq 0 ]; then                 # loose files: flatten to basenames (clean)
+    zip -j -q "$out" "$@"
+  else                                            # mix of files + folders: keep structure
+    zip -r -q "$out" "$@"
+  fi
+else                                              # no zip → tar.gz fallback
+  out="${out%.zip}.tar.gz"
+  if [ "$#" -eq 1 ] && [ -d "$1" ]; then
+    tar -C "$(dirname "$1")" -czf "$out" "$(basename "$1")"
+  else
+    tar -czf "$out" "$@"
+  fi
+fi
+
+echo "→ packed $(basename "$out") ($(du -h "$out" | cut -f1)) — opening share sheet"
+send "$out"

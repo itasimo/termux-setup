@@ -15,6 +15,7 @@ your PATH by `tools.zsh` (sourced from `~/.zshrc`).
 | `mqttdash` | live MQTT dashboard: latest value per topic in a table |
 | `mqtt-broker` | start a local mosquitto broker on :1883 for testing (`-d` = background) |
 | `serve` | serve a folder over HTTP: HTML renders + live reload, plus `--share` (public URL) and `--seed` (magnet) |
+| `share` | open Android's share sheet to send a file/folder to someone (WhatsApp, email, Bluetooth, Nearby…) |
 | `nightwatch` | low-power full-screen night-sky screensaver: clock, battery, weather, moon, stocks |
 
 ## Rendering HTML folders

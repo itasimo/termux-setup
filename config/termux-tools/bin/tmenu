@@ -12,10 +12,12 @@ sel=$(printf '%s\n' \
   'serve     — render this folder in the browser (live reload)' \
   'serve-share — put this folder online (temporary public URL + QR)' \
   'serve-seed  — share a file/folder as a magnet link / .torrent' \
+  'share      — send a file/folder to someone (Android share sheet)' \
   'nightwatch — full-screen night-sky screensaver (clock, weather, stocks)' \
   | fzf --prompt="tools> " --header="Enter to run") || exit 0
 case "$sel" in
   nightwatch*) nightwatch ;;
+  share*) read -rp "file/folder to share: " f; [ -n "$f" ] && share "$f" ;;
   sshm*) sshm ;;
   ytm*) ytm ;;
   fkill*) fkill ;;
